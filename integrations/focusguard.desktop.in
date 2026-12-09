@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=FocusGuard
+Comment=Учебный таймер и контроль игр
+Exec=@EXECUTABLE@
+Icon=@ICON@
+Terminal=false
+Type=Application
+Categories=Utility;Education;
+Keywords=Study;Focus;Timer;Dota;
+StartupNotify=true

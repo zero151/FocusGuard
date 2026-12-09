@@ -1,0 +1,22 @@
+[study]
+session_minutes = 25
+extension_minutes = 15
+idle_timeout_seconds = 90
+allowed_apps = ["foot", "firefox", "virt-manager", "code", "kitty", "alacritty", "wireshark", "burp"]
+directions = ["Администрирование Linux"]
+movement_reps = 7
+
+[gaming]
+matches_per_session = 2
+daily_match_limit = 5
+game_minutes_per_session = 45
+gsi_port = 53000
+reconnect_grace_minutes = 15
+auto_close_enabled = true
+auto_close_delay_seconds = 10
+
+[notifications]
+enabled = true
+reminder_interval_minutes = 60
+quiet_hours_start = "23:00"
+quiet_hours_end = "09:00"

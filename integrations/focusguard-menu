@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+FG="$HOME/.local/bin/focusguard"
+
+while true; do
+    clear
+    echo "========== FocusGuard =========="
+    "$FG" status
+    echo
+    echo "1. Начать / продолжить занятие"
+    echo "2. Пауза"
+    echo "3. Сдать отчёт"
+    echo "4. История занятий"
+    echo "5. Включить день отдыха"
+    echo "6. Выключить день отдыха"
+    echo "7. Настройки"
+    echo "0. Закрыть"
+    echo
+    read -rp "Выбор: " option
+
+    case "$option" in
+        1) "$FG" start ;;
+        2) "$FG" pause ;;
+        3)
+            read -rp "Что изучил: " summary
+            "$FG" report "$summary"
+            ;;
+        4) "$FG" history ;;
+        5)
+            read -rp "Включить отдых? [y/N]: " answer
+            [[ "$answer" == "y" ]] && "$FG" rest
+            ;;
+        6) "$FG" rest-off ;;
+        7) nano "$HOME/.config/focusguard/config.toml" ;;
+        0) exit ;;
+    esac
+
+    read -rp "Enter для продолжения..."
+done

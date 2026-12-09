@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -eu
+
+echo "Перед удалением закрой FocusGuard и все игры с подключённым FocusGuard."
+echo "Верни исходные параметры запуска всех подключённых игр в Steam."
+echo
+read -rp "Параметры восстановлены? [y/N]: " answer
+
+[[ "$answer" == "y" ]] || exit 0
+
+assets=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+python "$assets/panel.py"
+
+systemctl --user disable --now focusguard.service
+
+rm -f ~/.config/systemd/user/focusguard.service
+rm -f ~/.config/omarchy/bar/modules/focusguard.qml
+
+
+systemctl --user daemon-reload
+
+backup=$(mktemp -d "$HOME/focusguard-archive.XXXXXX")
+
+for item in "$HOME/.local/share/Steam/steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration/gamestate_integration_focusguard.cfg" "$HOME/.local/share/applications/focusguard.desktop" "$HOME/.local/share/icons/focusguard.svg"; do
+    if [[ -e "$item" || -L "$item" ]]; then
+        mv -- "$item" "$backup/"
+    fi
+done
+
+mv ~/focusguard "$backup/project"
+mv ~/.config/focusguard "$backup/config"
+if [[ -d ~/.local/share/focusguard ]]; then mv ~/.local/share/focusguard "$backup/data"; fi
+
+rm -f ~/.local/bin/focusguard
+rm -f ~/.local/bin/focusguard-menu
+rm -f ~/.local/bin/focusguard-gui
+rm -f ~/.local/bin/focusguard-uninstall
+
+echo "FocusGuard удалён."
+echo "Резервная копия: $backup"
