@@ -4,6 +4,8 @@ FocusGuard помогает договориться с собой об игра
 
 Приложение рассчитано на одного пользователя **Omarchy с Hyprland и панелью omarchy-shell**. Окно и виджет написаны на QML для Quickshell, фоновая служба и CLI — на Python. История хранится в локальной SQLite. Другие Linux-дистрибутивы не проверены. Для GNOME, KDE, macOS и Windows 10/11 готовых версий пока нет.
 
+<img width="914" height="1026" alt="image" src="https://github.com/user-attachments/assets/672dde5b-ad0c-4aa3-bd37-645df14e4ad2" />
+
 ## Установка на Omarchy
 
 Понадобятся Python 3.11 или новее с модулем SQLite, Bash, пользовательский systemd, Hyprland, Quickshell с поддержкой Wayland IdleMonitor и панель Omarchy с поддержкой пользовательских QML-модулей. Для уведомлений нужен `notify-send`, для звука — `pw-play` и звуки freedesktop, для кнопки «Настройки» — `foot` и `nano`. Игровые функции рассчитаны на нативную установку Steam для Linux. Занятия и спортивный дневник доступны и без Steam.
