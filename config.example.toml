@@ -1,10 +1,19 @@
+[general]
+show_overachievement = true  # Показывать результат выше 100%
+
 [study]
+weekly_goal_minutes = 300
+weekly_goal_direction = ""  # Пустая строка включает все направления
 session_minutes = 25
 extension_minutes = 15
 idle_timeout_seconds = 90
 allowed_apps = ["foot", "firefox", "virt-manager", "code", "kitty", "alacritty", "wireshark", "burp"]
 directions = ["Администрирование Linux"]
 movement_reps = 7
+
+[sport]
+weekly_goal_repetitions = 100
+weekly_goal_exercise = ""  # Пустая строка включает все упражнения
 
 [gaming]
 matches_per_session = 2

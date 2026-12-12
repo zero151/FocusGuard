@@ -15,6 +15,7 @@ import time
 import tomllib
 import uuid
 
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from datetime import date, datetime, timedelta
@@ -46,12 +47,19 @@ def config():
             raise ConfigError(f"В настройках отсутствует {section}.{key}")
         return table.get(key, default)
 
+    cfg.setdefault("general", {})
+    if type(setting("general", "show_overachievement", True)) is not bool:
+        raise ConfigError("general.show_overachievement должен быть true или false")
+
+    cfg.setdefault("sport", {})
     numeric = (
         # Section, key, default, accepted types, minimum, maximum
         ("study", "session_minutes", None, (int, float), 0, None),
+        ("study", "weekly_goal_minutes", 300, (int,), 1, 7 * 24 * 60),
         ("study", "extension_minutes", 10, (int, float), None, None),
         ("study", "idle_timeout_seconds", None, (int, float), None, None),
         ("study", "movement_reps", 5, (int,), None, None),
+        ("sport", "weekly_goal_repetitions", 100, (int,), 1, 2**63 - 1),
         ("gaming", "daily_match_limit", None, (int,), 0, None),
         ("gaming", "matches_per_session", None, (int,), 0, None),
         ("gaming", "game_minutes_per_session", 30, (int,), 1, None),
@@ -75,6 +83,14 @@ def config():
     apps = setting("study", "allowed_apps")
     if not isinstance(apps, list) or not all(isinstance(app, str) and app for app in apps):
         raise ConfigError("study.allowed_apps должен содержать список классов окон")
+    goal_direction = setting("study", "weekly_goal_direction", "")
+    if not isinstance(goal_direction, str):
+        raise ConfigError("study.weekly_goal_direction требует названия направления")
+    cfg["study"]["weekly_goal_direction"] = " ".join(goal_direction.split())
+    exercise = setting("sport", "weekly_goal_exercise", "")
+    if not isinstance(exercise, str):
+        raise ConfigError("sport.weekly_goal_exercise требует названия упражнения")
+    cfg["sport"]["weekly_goal_exercise"] = " ".join(exercise.split())
     directions = setting("study", "directions", [])
     if not isinstance(directions, list) or not all(isinstance(name, str) and name.strip() for name in directions):
         raise ConfigError("study.directions должен содержать список непустых названий")
@@ -138,9 +154,12 @@ def connect():
             WHERE (type='table' AND name IN ('state', 'directions', 'sport_entries'))
                OR (type='trigger' AND name='sport_from_report')
         """)}
-        if ({"movement", "direction"} <= columns
-                and schema_objects == {"state", "directions", "sport_entries", "sport_from_report"}
-                and db.execute("SELECT 1 FROM state WHERE id=1").fetchone()):
+        previous_schema_ready = (
+            {"movement", "direction"} <= columns
+            and schema_objects == {"state", "directions", "sport_entries", "sport_from_report"}
+            and db.execute("SELECT 1 FROM state WHERE id=1").fetchone() is not None
+        )
+        if previous_schema_ready and "early_finish" in columns:
             return db
 
         db.execute("BEGIN IMMEDIATE")
@@ -152,7 +171,8 @@ def connect():
                 seconds INTEGER NOT NULL,
                 summary TEXT NOT NULL,
                 movement TEXT NOT NULL DEFAULT '',
-                direction TEXT NOT NULL DEFAULT ''
+                direction TEXT NOT NULL DEFAULT '',
+                early_finish INTEGER NOT NULL DEFAULT 0
             )
         """)
         # Recheck under the write lock in case another client migrated first.
@@ -161,6 +181,12 @@ def connect():
             db.execute("ALTER TABLE reports ADD COLUMN movement TEXT NOT NULL DEFAULT ''")
         if "direction" not in columns:
             db.execute("ALTER TABLE reports ADD COLUMN direction TEXT NOT NULL DEFAULT ''")
+        if "early_finish" not in columns:
+            db.execute("ALTER TABLE reports ADD COLUMN early_finish INTEGER NOT NULL DEFAULT 0")
+        if previous_schema_ready:
+            # Adding only early_finish must not reimport TOML directions or old exercise sets.
+            db.commit()
+            return db
         migrate_sport_entries(db)
         db.execute("CREATE TABLE IF NOT EXISTS directions (name_key TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
         remember_direction(db, DEFAULT_DIRECTION)
@@ -327,12 +353,22 @@ def launch():
 
 
 
+def can_finish_early(db, state):
+    if (state["mode"] not in ("studying", "paused") or state.get("study_goal_met")
+            or state["elapsed"] < 1):
+        return False
+    return db.execute("""
+        SELECT 1 FROM reports WHERE early_finish = 0 AND date(created_at, 'localtime') = ?
+        ORDER BY id DESC LIMIT 1
+    """, (state["date"],)).fetchone() is not None
+
+
 def game_seconds(db, state, cfg):
     if state.get("game_time_date") == state["date"]:
         return state["game_seconds_left"]
     # Include reports submitted earlier today with the previous CLI.
     reports, = db.execute(
-        "SELECT COUNT(*) FROM reports WHERE date(created_at, 'localtime') = ?",
+        "SELECT COUNT(*) FROM reports WHERE early_finish = 0 AND date(created_at, 'localtime') = ?",
         (state["date"],)
     ).fetchone()
     return reports * cfg["gaming"].get("game_minutes_per_session", 30) * 60
@@ -428,7 +464,7 @@ def launch_timed(args):
     with closing(connect()) as db:
         day, rest, remaining, _ = game_budget(db, cfg)
         if not rest and remaining <= 0:
-            message = "Игровое время на сегодня закончилось. Сдай отчёт за занятие."
+            message = "Игровое время на сегодня закончилось. Сдай отчёт за полное занятие."
             notify(message, cfg)
             sys.exit(message)
 
@@ -983,7 +1019,7 @@ def run_timer(db, server):
             notify(message, cfg)
 
 
-HELP_TEXT = 'FOCUSGUARD — СПРАВКА\n\nУПРАВЛЕНИЕ ОБУЧЕНИЕМ\n\nfocusguard start\n    Начать или продолжить занятие.\n\nfocusguard pause\n    Пауза с сохранением времени.\n\nfocusguard continue\n    Продлить занятие после выполнения цели.\n\nfocusguard finish\n    Завершить продлённое занятие.\n\nfocusguard report --direction="Администрирование Linux" "Отчёт"\n    Сохранить отчёт с направлением. В терминале можно выбрать\n    номер, ввести + для своего названия или пропустить выбор.\n    Без направления флаг --direction можно опустить.\n\nfocusguard add-sport "Приседания" 12\n    Записать упражнение и число повторений.\n\nfocusguard history\n    Показать историю учебных занятий.\n\nfocusguard cancel-close\n    Отменить запланированный выход из Dota.\n\n\nУПРАВЛЕНИЕ СЕРВИСОМ\n\nfocusguard status\n    Состояние занятия и игровых кредитов.\n\nfocusguard restart\n    Перезапустить службу.\n\nfocusguard help\n    Показать эту справку.\n\nfocusguard rest\n    Включить день отдыха.\n\nfocusguard rest-off\n    Выключить день отдыха.\n\nfocusguard-gui\n    Открыть графический интерфейс.\n\nfocusguard-menu\n    Открыть терминальное меню.\n\n\nНАСТРОЙКИ И ДИАГНОСТИКА\n\nnano ~/.config/focusguard/config.toml\n    Редактировать настройки.\n\nsystemctl --user status focusguard.service\n    Состояние службы systemd.\n\njournalctl --user -u focusguard.service -f\n    Просмотр логов в реальном времени.\n\nsystemctl --user stop focusguard.service\n    Остановить службу.\n\nsystemctl --user start focusguard.service\n    Запустить службу.\n\n\nВНУТРЕННИЕ КОМАНДЫ\n\nfocusguard dashboard\n    Данные интерфейса и статистика в JSON.\n\nfocusguard ui-state active\nfocusguard ui-state idle\n    Передача активности из панели.\n\nfocusguard launch -- КОМАНДА\n    Проверка разрешения перед запуском игры.\n\nfocusguard daemon\n    Фоновый режим. Вручную не запускать,\n    если служба systemd уже работает.\n\n\nУДАЛЕНИЕ\n\nfocusguard-uninstall\n    Удаление сервиса с резервной копией.\n    Перед удалением восстановить\n    исходные параметры запуска Steam.\n'
+HELP_TEXT = 'FOCUSGUARD — СПРАВКА\n\nУПРАВЛЕНИЕ ОБУЧЕНИЕМ\n\nfocusguard start\n    Начать или продолжить занятие.\n\nfocusguard pause\n    Пауза с сохранением времени.\n\nfocusguard continue\n    Продлить занятие после выполнения цели.\n\nfocusguard finish\n    Завершить продлённое занятие или повторное после полного отчёта сегодня.\n    Досрочный отчёт сохраняет время без новых наград. Команда continue\n    из такой формы возвращает к исходной цели.\n\nfocusguard report --direction="Администрирование Linux" "Отчёт"\n    Сохранить отчёт с направлением. В терминале можно выбрать\n    номер, ввести + для своего названия или пропустить выбор.\n    Без направления флаг --direction можно опустить.\n\nfocusguard add-sport "Приседания" 12\n    Записать упражнение и число повторений.\n\nfocusguard history\n    Показать историю учебных занятий.\n\nfocusguard cancel-close\n    Отменить запланированный выход из Dota.\n\n\nУПРАВЛЕНИЕ СЕРВИСОМ\n\nfocusguard status\n    Состояние занятия и игровых кредитов.\n\nfocusguard restart\n    Перезапустить службу.\n\nfocusguard help\n    Показать эту справку.\n\nfocusguard rest\n    Включить день отдыха.\n\nfocusguard rest-off\n    Выключить день отдыха.\n\nfocusguard-gui\n    Открыть графический интерфейс.\n\nfocusguard-menu\n    Открыть терминальное меню.\n\n\nНАСТРОЙКИ И ДИАГНОСТИКА\n\nnano ~/.config/focusguard/config.toml\n    Редактировать настройки.\n\nsystemctl --user status focusguard.service\n    Состояние службы systemd.\n\njournalctl --user -u focusguard.service -f\n    Просмотр логов в реальном времени.\n\nsystemctl --user stop focusguard.service\n    Остановить службу.\n\nsystemctl --user start focusguard.service\n    Запустить службу.\n\n\nВНУТРЕННИЕ КОМАНДЫ\n\nfocusguard dashboard\n    Данные интерфейса и статистика в JSON.\n\nfocusguard ui-state active\nfocusguard ui-state idle\n    Передача активности из панели.\n\nfocusguard launch -- КОМАНДА\n    Проверка разрешения перед запуском игры.\n\nfocusguard daemon\n    Фоновый режим. Вручную не запускать,\n    если служба systemd уже работает.\n\n\nУДАЛЕНИЕ\n\nfocusguard-uninstall\n    Удаление сервиса с резервной копией.\n    Перед удалением восстановить\n    исходные параметры запуска Steam.\n'
 
 
 def remember_direction(db, name):
@@ -1003,9 +1039,117 @@ def direction_choices(db, cfg):
     return choices
 
 
-def study_activity(db, days):
-    day_index = {day.isoformat(): i for i, day in enumerate(days)}
-    week_seconds = [0] * len(days)
+def goal_percent_label(done, target, show_overachievement):
+    # Keep the bar capped and use integer arithmetic even for very large totals.
+    if done <= target or not show_overachievement:
+        return f"{min(100, done * 100 // target)}%"
+    whole, fraction = divmod(done * 10000 // target, 100)
+    if whole == 100 and not fraction:
+        return ">100%"
+    if fraction:
+        return f"{whole},{fraction:02d}".rstrip("0") + "%"
+    return f"{whole}%"
+
+
+def goal_settings(cfg):
+    return (cfg["study"].get("weekly_goal_minutes", 300), cfg["study"]["weekly_goal_direction"],
+            cfg["sport"].get("weekly_goal_repetitions", 100), cfg["sport"]["weekly_goal_exercise"])
+
+
+def save_week_plan(db, day, cfg):
+    # Use the local date returned by the insert, even if it crossed midnight.
+    recorded = date.fromisoformat(day)
+    monday = recorded - timedelta(days=recorded.weekday())
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS weekly_plans (
+            monday TEXT PRIMARY KEY, minutes INTEGER NOT NULL, direction TEXT NOT NULL,
+            repetitions INTEGER NOT NULL, exercise TEXT NOT NULL
+        )
+    """)
+    db.execute("""
+        INSERT INTO weekly_plans VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(monday) DO UPDATE SET
+            minutes=excluded.minutes, direction=excluded.direction,
+            repetitions=excluded.repetitions, exercise=excluded.exercise
+    """, (monday.isoformat(), *goal_settings(cfg)))
+
+
+def archived_plan(db, monday):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='weekly_plans'").fetchone():
+        return db.execute("""
+            SELECT minutes, direction, repetitions, exercise FROM weekly_plans WHERE monday=?
+        """, (monday.isoformat(),)).fetchone()
+
+
+def week_details(entries, field, amount, scope, target, show_overachievement):
+    key = scope.casefold()
+    counts = Counter()
+    totals = Counter()
+    for entry in entries:
+        if key and " ".join(entry[field].split()).casefold() != key:
+            continue
+        day = entry["date"][:10]
+        counts[day] += 1
+        totals[day] += entry[amount]
+    done = sum(totals.values())
+    return {
+        "scope": scope, "target": str(target), "total": str(done), "count": sum(counts.values()),
+        "percent_label": goal_percent_label(done, target, show_overachievement),
+        "days": [{"date": day, "count": counts[day], "total": str(totals[day])}
+                 for day in sorted(totals)],
+    }
+
+
+def chart_week(today, selection):
+    current = today - timedelta(days=today.weekday())
+    try:
+        start = current if selection == "current" else date.fromisoformat(selection)
+    except ValueError:
+        sys.exit("Укажи current или дату понедельника в формате ГГГГ-ММ-ДД.")
+    if start.weekday() or start > current:
+        sys.exit("Выбери понедельник текущей или прошедшей недели.")
+    days = [start + timedelta(days=i) for i in range(7)]
+    end = days[-1]
+    first = start.strftime("%d.%m" if start.year == end.year else "%d.%m.%Y")
+    following = None
+    if start < current:
+        following = "current" if (current - start).days == 7 else (start + timedelta(weeks=1)).isoformat()
+    return days, {
+        "label": f"{first} – {end:%d.%m.%Y}",
+        "previous": (start - timedelta(weeks=1)).isoformat() if start.toordinal() > 7 else None,
+        "next": following,
+        "today_index": today.weekday() if start == current else -1,
+    }
+
+
+def goal_week(today):
+    monday = today - timedelta(days=today.weekday())
+    return {
+        "start": monday.strftime("%d.%m"),
+        "end": (monday + timedelta(days=6)).strftime("%d.%m"),
+        "days_left": 7 - today.weekday(),
+    }
+
+
+def weekly_goal(today, daily_seconds, study):
+    week = goal_week(today)
+    done = sum(daily_seconds[-(today.weekday() + 1):])
+    target = study.get("weekly_goal_minutes", 300) * 60
+    remaining = max(0, target - done)
+    return {
+        **week,
+        "direction": study["weekly_goal_direction"],
+        "target_seconds": target,
+        "done_seconds": done,
+        "remaining_seconds": remaining,
+        "daily_plan_minutes": math.ceil(target / (60 * 7)),
+        "minutes_per_day": math.ceil(remaining / (60 * week["days_left"])),
+    }
+
+
+def study_activity(db, days, study, today, goal_days):
+    relevant = set(goal_days) | {day.isoformat() for day in days if day <= today}
+    week_seconds = Counter()
     names = {}
     totals = {}
     seconds_by_direction = {}
@@ -1017,24 +1161,48 @@ def study_activity(db, days):
         if key not in names:
             names[key] = name
             totals[key] = 0
-            seconds_by_direction[key] = [0] * len(days)
+            seconds_by_direction[key] = Counter()
         totals[key] += seconds
-        if day in day_index:
-            index = day_index[day]
-            week_seconds[index] += seconds
-            seconds_by_direction[key][index] += seconds
-    week = [{"date": day.strftime("%d.%m"), "minutes": seconds // 60}
-            for day, seconds in zip(days, week_seconds)]
+        if day in relevant:
+            week_seconds[day] += seconds
+            seconds_by_direction[key][day] += seconds
+    week = [{"date": day.strftime("%d.%m"), "minutes": week_seconds[day.isoformat()] // 60}
+            for day in days]
     directions = [
         {"direction": names[key], "seconds": str(totals[key]),
-         "week_minutes": [seconds // 60 for seconds in seconds_by_direction[key]]}
+         "week_minutes": [seconds_by_direction[key][day.isoformat()] // 60 for day in days]}
         for key in sorted(names, key=lambda key: (not key, key))
     ]
-    return week, directions
+    key = study["weekly_goal_direction"].casefold()
+    daily = seconds_by_direction.get(key, Counter()) if key else week_seconds
+    goal = weekly_goal(today, [daily[day] for day in goal_days], study)
+    return week, directions, goal, week_seconds[today.isoformat()] // 60
 
 
-def sport_week(db, days):
-    day_index = {day.isoformat(): i for i, day in enumerate(days)}
+def sport_goal(today, repetitions, sport):
+    week = goal_week(today)
+    exercise = sport["weekly_goal_exercise"]
+    key = exercise.casefold()
+    target = sport.get("weekly_goal_repetitions", 100)
+    start = -(today.weekday() + 1)
+    done = sum(sum(values[start:]) for name, values in repetitions.items()
+               if not key or " ".join(name.split()) == key)
+    remaining = max(0, target - done)
+    days = week["days_left"]
+    return {
+        **week,
+        "exercise": exercise,
+        "target_repetitions": str(target),
+        "done_repetitions": str(done),
+        "remaining_repetitions": str(remaining),
+        "daily_plan_repetitions": str((target + 6) // 7),
+        "repetitions_per_day": str((remaining + days - 1) // days),
+        "percent": min(100, 100 * done // target),
+    }
+
+
+def sport_week(db, days, sport, today, goal_days):
+    relevant = set(goal_days) | {day.isoformat() for day in days if day <= today}
     names = {}
     repetitions = {}
     totals = {}
@@ -1044,15 +1212,18 @@ def sport_week(db, days):
         key = name.casefold()
         if key not in names:
             names[key] = name
-            repetitions[key] = [0] * len(days)
+            repetitions[key] = Counter()
             totals[key] = 0
         totals[key] += count
-        if day in day_index:
-            repetitions[key][day_index[day]] += count
+        if day in relevant:
+            repetitions[key][day] += count
 
     # Keep labels exact even when a daily total exceeds JavaScript's safe integer range.
-    return [{"exercise": names[key], "total": str(totals[key]), "repetitions": [str(n) for n in repetitions[key]]}
-            for key in sorted(names)]
+    series = [{"exercise": names[key], "total": str(totals[key]),
+               "repetitions": [str(repetitions[key][day.isoformat()]) for day in days]}
+              for key in sorted(names)]
+    current = {key: [counts[day] for day in goal_days] for key, counts in repetitions.items()}
+    return series, sport_goal(today, current, sport)
 
 
 def activity_stats(db, today, exercise=None):
@@ -1114,12 +1285,32 @@ def main():
         print('focusguard add-direction "Название"\n    Сохранить направление для будущих отчётов.\n'
               'В «Настройках» можно указать список в секции [study], например\n'
               '    directions = ["Администрирование Linux", "Сети"]\n')
+        print('ЦЕЛИ НЕДЕЛИ\n\n'
+              'Открой «Настройки». В существующем разделе [study] укажи\n'
+              '    weekly_goal_minutes = 300\n'
+              '    weekly_goal_direction = ""\n\n'
+              'Для спорта добавь в конец файла раздел, если его ещё нет\n'
+              '    [sport]\n'
+              '    weekly_goal_repetitions = 100\n'
+              '    weekly_goal_exercise = ""\n\n'
+              'Пустые строки включают все направления и упражнения. Для одной цели\n'
+              'укажи название, например "Администрирование Linux" или "Отжимания".\n'
+              'План на день — седьмая часть цели с округлением вверх.\n'
+              'Текущий темп учитывает остаток до воскресенья, включая сегодня.\n\n'
+              'Стрелки над графиком переключают недели с понедельника по воскресенье.\n'
+              'Для прошлой недели открой «Итоги недели». Обе цели сохраняются при\n'
+              'записи занятия или подхода. Если сохранённого плана нет, процент\n'
+              'считается по текущей цели.\n\n'
+              'В разделе [general] настрой проценты для обеих целей.\n'
+              '    show_overachievement = true\n'
+              'true показывает перевыполнение, например 125%. false ограничивает\n'
+              'процент значением 100%. Шкала всегда заполняется до края.\n')
         print("ИГРЫ С ЛИМИТОМ ВРЕМЕНИ\n\n"
               "В окне FocusGuard нажми «Добавить игру», выбери её и нажми «Подключить».\n"
               "Если Steam работает, штатно выйди из него и оставь окно подключения открытым.\n"
               "Список установленных игр и ярлыков также доступен через focusguard steam-games.\n"
               "Для отключения верни прежние параметры запуска игры в Steam.\n"
-              "Минуты за новый отчёт задаёт [gaming] game_minutes_per_session.\n"
+              "Минуты за полное занятие задаёт [gaming] game_minutes_per_session.\n"
               "Остаток общий до полуночи. Меню и пауза расходуют время.\n"
               "В день отдыха время не расходуется.")
         return
@@ -1143,8 +1334,17 @@ def main():
         count = sys.argv[3].lstrip("0")
         if not re.fullmatch(r"[1-9][0-9]{0,18}", count) or int(count) > 2**63 - 1:
             sys.exit("Введи положительное целое число повторений в пределах SQLite INTEGER.")
+        try:
+            cfg = config()
+        except ConfigError:
+            cfg = None  # Standalone sets can still be logged without a valid TOML.
         with closing(connect()) as db, db:
-            db.execute("INSERT INTO sport_entries(exercise, repetitions) VALUES (?, ?)", (exercise, int(count)))
+            day, = db.execute("""
+                INSERT INTO sport_entries(exercise, repetitions) VALUES (?, ?)
+                RETURNING date(created_at, 'localtime')
+            """, (exercise, int(count))).fetchone()
+            if cfg:
+                save_week_plan(db, day, cfg)
         print(f"Записано: {exercise} · {count} повт.")
         return
 
@@ -1245,37 +1445,69 @@ def main():
         output = interface_state(state, cfg)
 
         output["game_seconds_left"] = math.ceil(game_seconds(db, state, cfg))
-        today = date.today()
-        days = [today - timedelta(days=offset) for offset in range(6, -1, -1)]
-        output["week"], output["study_totals"] = study_activity(db, days)
-        output["sport_week"] = sport_week(db, days)
-        output["today_minutes"] = output["week"][-1]["minutes"]
+        output["can_finish_early"] = can_finish_early(db, state)
+        today = date.fromisoformat(state["date"])
+        if len(sys.argv) == 2:
+            # Older windows expect today in the last column.
+            days = [today - timedelta(days=offset) for offset in range(6, -1, -1)]
+        elif len(sys.argv) == 4 and sys.argv[2] == "--week":
+            days, output["chart_week"] = chart_week(today, sys.argv[3])
+        else:
+            sys.exit("focusguard dashboard [--week current|ГГГГ-ММ-ДД]")
+        goal_days = [(today - timedelta(days=i)).isoformat() for i in range(today.weekday(), -1, -1)]
+        output["week"], output["study_totals"], output["weekly_goal"], output["today_minutes"] = study_activity(
+            db, days, cfg["study"], today, goal_days
+        )
+        output["sport_week"], output["sport_goal"] = sport_week(db, days, cfg["sport"], today, goal_days)
+        show_overachievement = cfg["general"].get("show_overachievement", True)
+        study = output["weekly_goal"]
+        sport = output["sport_goal"]
+        study["percent_label"] = goal_percent_label(
+            study["done_seconds"], study["target_seconds"], show_overachievement
+        )
+        sport["percent_label"] = goal_percent_label(
+            int(sport["done_repetitions"]), int(sport["target_repetitions"]), show_overachievement
+        )
         output["movement_reps"] = 0  # Older windows use this field to show the mandatory selector.
         output["directions"] = list(direction_choices(db, cfg).values())
 
+        archive = days[-1] < today
+        bounds = (days[0].isoformat(), days[-1].isoformat()) if archive else ()
+        period = " WHERE date(created_at, 'localtime') BETWEEN ? AND ?" if archive else ""
+        limit = "" if archive else " LIMIT 50"
         output["history"] = [
             {
                 "date": row[0],
                 "minutes": row[1] // 60,
                 "summary": row[2],
                 "movement": row[3],
-                "direction": row[4]
+                "direction": row[4],
+                "seconds": row[1],
+                "early_finish": bool(row[5])
             }
             for row in db.execute("""
                 SELECT datetime(created_at, 'localtime'),
-                       seconds, summary, movement, direction
+                       seconds, summary, movement, direction, early_finish
                 FROM reports
-                ORDER BY id DESC LIMIT 50
-            """)
+            """ + period + " ORDER BY id DESC" + limit, bounds)
         ]
 
         output["sport_history"] = [
             {"date": stamp, "exercise": exercise, "repetitions": count}
             for stamp, exercise, count in db.execute("""
                 SELECT datetime(created_at, 'localtime'), exercise, repetitions
-                FROM sport_entries ORDER BY created_at DESC, id DESC LIMIT 50
-            """)
+                FROM sport_entries
+            """ + period + " ORDER BY created_at DESC, id DESC" + limit, bounds)
         ]
+        if archive:
+            plan = archived_plan(db, days[0])
+            minutes, direction, repetitions, exercise = plan or goal_settings(cfg)
+            chart = output["chart_week"]
+            chart["saved_plan"] = plan is not None
+            chart["study"] = week_details(output["history"], "direction", "seconds",
+                                          direction, minutes * 60, show_overachievement)
+            chart["sport"] = week_details(output["sport_history"], "exercise", "repetitions",
+                                          exercise, repetitions, show_overachievement)
         print(json.dumps(output, ensure_ascii=False))
 
     elif command == "ui-state":
@@ -1291,6 +1523,7 @@ def main():
             print(json.dumps(output))
 
     elif command == "status":
+        state["can_finish_early"] = can_finish_early(db, state)
         state["game_seconds_left"] = math.ceil(game_seconds(db, state, cfg))
         print(json.dumps(
             state,
@@ -1308,6 +1541,9 @@ def main():
     elif command == "continue":
         if state["mode"] != "report":
             print("Учебная цель ещё не выполнена.")
+        elif state.pop("early_report", False):
+            state["mode"] = "studying"
+            message = "Продолжаем занятие до исходной цели."
         else:
             extra = max(
                 1, cfg["study"].get("extension_minutes", 10)
@@ -1328,6 +1564,10 @@ def main():
         ):
             state["mode"] = "report"
             message = "Занятие завершено. Заполни отчёт."
+        elif can_finish_early(db, state):
+            state["mode"] = "report"
+            state["early_report"] = True
+            message = "Заполни отчёт без новых игровых наград или продолжи занятие."
         else:
             print("Сначала выполни минимальное учебное время.")
 
@@ -1347,34 +1587,30 @@ def main():
             print("Напиши краткий отчёт.")
 
         else:
-            minutes = cfg["gaming"].get("game_minutes_per_session", 30)
-            balance = game_seconds(db, state, cfg) + minutes * 60
-            state.update(game_time_date=state["date"], game_seconds_left=balance)
+            early = state.pop("early_report", False)
+            if not early:
+                minutes = cfg["gaming"].get("game_minutes_per_session", 30)
+                balance = game_seconds(db, state, cfg) + minutes * 60
+                state.update(game_time_date=state["date"], game_seconds_left=balance)
+                remaining = max(0, cfg["gaming"]["daily_match_limit"] - state["matches_today"])
+                state["credits"] = min(cfg["gaming"]["matches_per_session"], remaining)
             direction = " ".join((direction or "").split())
             if direction:
                 # Names managed in TOML should follow subsequent edits to that file.
                 known = direction_choices(db, cfg).get(direction.casefold())
                 direction = known or remember_direction(db, direction)
-            db.execute(
-                "INSERT INTO reports(seconds, summary, movement, direction) VALUES (?, ?, ?, ?)",
+            day, = db.execute(
+                "INSERT INTO reports(seconds, summary, movement, direction, early_finish) VALUES (?, ?, ?, ?, ?) "
+                "RETURNING date(created_at, 'localtime')",
                 (
                     int(state["elapsed"]),
                     summary,
                     movement_text,
-                    direction
+                    direction,
+                    int(early)
                 )
-            )
-
-            remaining = max(
-                0,
-                cfg["gaming"]["daily_match_limit"]
-                - state["matches_today"]
-            )
-
-            state["credits"] = min(
-                cfg["gaming"]["matches_per_session"],
-                remaining
-            )
+            ).fetchone()
+            save_week_plan(db, day, cfg)
 
             state["elapsed"] = 0
             state["study_goal_met"] = False
@@ -1384,7 +1620,7 @@ def main():
                 "unlocked" if state["credits"] else "locked"
             )
 
-            message = (
+            message = "Время записано без новых игровых наград." if early else (
                 f"Занятие завершено. "
                 f"Доступно матчей: {state['credits']}. "
                 f"Игровое время: +{minutes} мин."
@@ -1405,16 +1641,18 @@ def main():
 
     elif command == "history":
         for row in db.execute("""
-            SELECT created_at, seconds, summary, direction
+            SELECT created_at, seconds, summary, direction, early_finish
             FROM reports ORDER BY id DESC
         """):
             direction_label = f"{row[3]} | " if row[3] else ""
-            print(f"{row[0]} | {row[1] // 60} мин | {direction_label}{row[2]}")
+            duration = f"{row[1]} с" if row[1] < 60 else f"{row[1] // 60} мин"
+            early_label = " · Досрочно" if row[4] else ""
+            print(f"{row[0]} | {duration}{early_label} | {direction_label}{row[2]}")
 
     else:
         print(
             "Команды: status, start, pause, "
-            "report, rest, rest-off, history"
+            "continue, finish, report, rest, rest-off, history"
         )
 
     if not reading:

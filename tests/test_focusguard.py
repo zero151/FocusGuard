@@ -215,7 +215,10 @@ class FocusGuardTest(unittest.TestCase):
             expected = [(1, stamps[0], "Отжимания", 5), (2, stamps[1], "Отжимания", 7),
                         (3, stamps[1], "Отжимания", 7)]
             self.assertEqual(legacy.execute(query).fetchall(), expected)
-            self.assertEqual(legacy.execute("SELECT * FROM reports ORDER BY id").fetchall(), original)
+            self.assertEqual(legacy.execute("""
+                SELECT id, created_at, seconds, summary, movement, direction FROM reports ORDER BY id
+            """).fetchall(), original)
+            self.assertEqual(legacy.execute("SELECT DISTINCT early_finish FROM reports").fetchall(), [(0,)])
             legacy.execute("BEGIN IMMEDIATE")
             fg.migrate_sport_entries(legacy)
             legacy.commit()
@@ -471,6 +474,348 @@ class FocusGuardTest(unittest.TestCase):
         state = self.state()
         self.assertEqual((state["mode"], state["elapsed"], state["idle_seen"], state["active_app"]),
                          ("paused", 143, 0, ""))
+
+    def test_early_finish_migration_only_adds_the_flag(self):
+        self.update(mode="paused", elapsed=80)
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("ALTER TABLE reports DROP COLUMN early_finish")
+            db.execute("""INSERT INTO reports(seconds, summary, direction, movement)
+                          VALUES (1500, 'Пример', 'Из TOML', '5 отжиманий')""")
+            db.execute("DELETE FROM sport_entries")
+        with ThreadPoolExecutor(3) as pool:
+            snapshots = list(pool.map(lambda _: json.loads(self.cli("dashboard").stdout), range(3)))
+        for data in snapshots:
+            self.assertEqual(data["directions"], [fg.DEFAULT_DIRECTION])
+            self.assertEqual(data["sport_history"], [])
+            self.assertEqual(data["history"][0]["direction"], "Из TOML")
+            self.assertFalse(data["history"][0]["early_finish"])
+            self.assertTrue(data["can_finish_early"])
+        with contextlib.closing(fg.connect()) as db:
+            self.assertEqual(db.total_changes, 0)
+
+    def test_short_repeat_records_time_without_replenishing_either_balance(self):
+        self.update(mode="studying", elapsed=480)
+        self.cli("finish")
+        self.assertEqual(self.state()["mode"], "studying")
+        self.update(mode="report", elapsed=1500, study_goal_met=True)
+        self.cli("report", "Первое")
+        self.cli("start")
+        self.cli("finish")
+        self.assertEqual(self.state()["mode"], "studying")
+        self.update(elapsed=481, credits=1, game_seconds_left=170.5)
+        self.cli("pause")
+        self.assertTrue(json.loads(self.cli("dashboard").stdout)["can_finish_early"])
+        self.cli("finish")
+        self.cli("report", " ")
+        self.assertTrue(self.state()["early_report"])
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda _: self.cli("report", "--direction=Сети", "Короткое"), range(2)))
+        data = json.loads(self.cli("dashboard").stdout)
+        self.assertEqual((data["credits"], data["game_seconds_left"], data["mode"]), (1, 171, "unlocked"))
+        self.assertNotIn("early_report", data)
+        self.assertEqual(data["weekly_goal"]["done_seconds"], 1981)
+        self.assertEqual(data["today_minutes"], 33)
+        self.assertEqual([x["early_finish"] for x in data["history"]], [True, False])
+        self.assertEqual(data["history"][0]["direction"], "Сети")
+        self.cli("start")
+        self.update(elapsed=1, credits=0, game_seconds_left=0)
+        self.cli("finish")
+        self.cli("report", "Третье")
+        self.assertIn("1 с · Досрочно | Третье", self.cli("history").stdout)
+        self.assertEqual(self.state()["mode"], "locked")
+        self.assertEqual(self.state()["game_seconds_left"], 0)
+        self.update(game_time_date="2000-01-01")
+        self.assertEqual(self.state()["game_seconds_left"], 1800)
+
+    def test_continue_from_early_report_restores_original_target(self):
+        self.update(mode="report", elapsed=1500)
+        self.cli("report", "Первое")
+        self.update(mode="studying", elapsed=700)
+        self.cli("finish")
+        self.assertTrue(self.state()["early_report"])
+        self.cli("continue")
+        data = json.loads(self.cli("dashboard").stdout)
+        self.assertEqual((data["mode"], data["elapsed"], data["target"]), ("studying", 700, 1500))
+        self.assertFalse(data.get("study_goal_met"))
+        self.assertNotIn("early_report", data)
+        self.update(mode="report", elapsed=1500, study_goal_met=True)
+        self.cli("report", "Полное")
+        self.assertEqual(self.state()["game_seconds_left"], 3600)
+
+    def test_early_permission_uses_local_day_of_full_report(self):
+        self.update(mode="studying", elapsed=10)
+        with contextlib.closing(fg.connect()) as db, db:
+            db.execute("""INSERT INTO reports(created_at, seconds, summary)
+                          VALUES (datetime('now','localtime','-1 day','utc'),1500,'Вчера')""")
+            db.execute("INSERT INTO reports(seconds, summary, early_finish) VALUES (10,'Сегодня',1)")
+        self.cli("finish")
+        self.assertEqual(self.state()["mode"], "studying")
+        self.assertFalse(self.state()["can_finish_early"])
+
+    def test_weekly_goal_calendar_rounding_and_completion(self):
+        study = {"weekly_goal_direction": ""}
+        monday = fg.date(2026, 12, 28)
+        start = fg.weekly_goal(monday, [600] * 6 + [0], study)
+        self.assertEqual((start["start"], start["end"]), ("28.12", "03.01"))
+        self.assertEqual((start["done_seconds"], start["target_seconds"], start["days_left"],
+                          start["minutes_per_day"]), (0, 18000, 7, 43))
+        thursday = fg.weekly_goal(monday + fg.timedelta(days=3), [7200] * 3 + [2700] * 4, study)
+        self.assertEqual((thursday["remaining_seconds"], thursday["minutes_per_day"]), (7200, 30))
+        sunday = monday + fg.timedelta(days=6)
+        for seconds, minutes in [(17939, 2), (17999, 1), (18000, 0), (20000, 0)]:
+            goal = fg.weekly_goal(sunday, [0] * 6 + [seconds], study)
+            self.assertEqual((goal["done_seconds"], goal["days_left"], goal["minutes_per_day"]),
+                             (seconds, 1, minutes))
+
+    def test_dashboard_resets_both_goals_at_local_monday_midnight(self):
+        self.addCleanup(fg.time.tzset)
+        self.enterContext(patch.dict(os.environ, TZ="Europe/Moscow"))
+        fg.time.tzset()
+        sunday = fg.date(2026, 12, 13)
+        monday = sunday + fg.timedelta(days=1)
+        calendar = self.enterContext(patch.object(fg, "date", wraps=fg.date))
+        calendar.today.return_value = sunday
+
+        def dashboard(week="current"):
+            with patch.object(sys, "argv", ["fg", "dashboard", "--week", week]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                fg.main()
+            return json.loads(output.getvalue())
+
+        def record(utc, seconds, reps):
+            with contextlib.closing(fg.connect()) as db, db:
+                db.execute("INSERT INTO reports(created_at, seconds, summary) VALUES (?, ?, 'Тема')",
+                           (utc, seconds))
+                db.execute("INSERT INTO sport_entries(created_at, exercise, repetitions) VALUES (?, 'Жим', ?)",
+                           (utc, reps))
+
+        record("2026-12-13 20:59:59", 18000, 100)
+        before = dashboard()
+        calendar.today.return_value = monday
+        after = dashboard()
+        for key in ("weekly_goal", "sport_goal"):
+            self.assertEqual(before[key]["percent_label"], "100%")
+            goal = after[key]
+            self.assertEqual((goal["start"], goal["end"], goal["days_left"]), ("14.12", "20.12", 7))
+            self.assertEqual(goal["percent_label"], "0%")
+        self.assertEqual(after["weekly_goal"]["done_seconds"], 0)
+        self.assertEqual(after["sport_goal"]["done_repetitions"], "0")
+        self.assertEqual(before["chart_week"]["today_index"], 6)
+        self.assertEqual(after["chart_week"]["today_index"], 0)
+        self.assertEqual([d["minutes"] for d in after["week"]], [0] * 7)
+        self.assertEqual(after["sport_week"][0]["repetitions"], ["0"] * 7)
+        self.assertEqual(after["history"], before["history"])
+        self.assertEqual(after["sport_history"], before["sport_history"])
+
+        record("2026-12-13 21:00:00", 60, 5)
+        new = dashboard()
+        self.assertEqual(new["weekly_goal"]["done_seconds"], 60)
+        self.assertEqual(new["sport_goal"]["done_repetitions"], "5")
+        self.assertEqual(new["week"][0]["minutes"], 1)
+        self.assertEqual(new["sport_week"][0]["repetitions"][0], "5")
+
+        past = dashboard(new["chart_week"]["previous"])
+        self.assertEqual(past["chart_week"]["today_index"], -1)
+        self.assertEqual(past["chart_week"]["next"], "current")
+        self.assertEqual(past["week"], before["week"])
+        self.assertEqual(past["study_totals"][0]["week_minutes"], [0] * 6 + [300])
+        self.assertEqual(past["sport_week"][0]["repetitions"], ["0"] * 6 + ["100"])
+        self.assertEqual(past["study_totals"][0]["seconds"], "18060")
+        self.assertEqual(past["sport_week"][0]["total"], "105")
+        for key in ("weekly_goal", "sport_goal", "today_minutes"):
+            self.assertEqual(past[key], new[key])
+        for key in ("history", "sport_history"):
+            self.assertEqual(past[key], before[key])
+        self.assertFalse(past["chart_week"]["saved_plan"])
+        for key in ("study", "sport"):
+            self.assertEqual(past["chart_week"][key]["percent_label"], "100%")
+
+        # A future-dated entry must not fill a later column or advance either goal.
+        record("2026-12-14 21:00:00", 180, 8)
+        current = dashboard()
+        self.assertEqual(current["week"], new["week"])
+        self.assertEqual(current["sport_week"][0]["repetitions"], ["5"] + ["0"] * 6)
+        self.assertEqual(current["weekly_goal"], new["weekly_goal"])
+        self.assertEqual(current["sport_goal"], new["sport_goal"])
+
+    def test_calendar_chart_navigation_across_year_and_empty_weeks(self):
+        today = fg.date(2027, 1, 6)
+        days, now = fg.chart_week(today, "current")
+        self.assertEqual((days[0], days[-1]), (fg.date(2027, 1, 4), fg.date(2027, 1, 10)))
+        self.assertEqual(now["today_index"], 2)
+        self.assertIsNone(now["next"])
+        _, past = fg.chart_week(today, now["previous"])
+        self.assertEqual(past["label"], "28.12.2026 – 03.01.2027")
+        _, older = fg.chart_week(today, past["previous"])
+        self.assertEqual(older["next"], "2026-12-28")
+        empty = json.loads(self.cli("dashboard", "--week", "2000-01-03").stdout)
+        self.assertEqual([d["minutes"] for d in empty["week"]], [0] * 7)
+        self.assertEqual(empty["chart_week"]["next"], "2000-01-10")
+        for key in ("study", "sport"):
+            self.assertEqual(empty["chart_week"][key]["days"], [])
+            self.assertEqual(empty["chart_week"][key]["percent_label"], "0%")
+        for invalid in ("2000-01-04", "9999-12-20", "invalid"):
+            self.assertNotEqual(self.cli("dashboard", "--week", invalid, check=False).returncode, 0)
+
+    def test_archive_uses_last_recorded_plan_and_includes_all_week_entries(self):
+        today = fg.date.today()
+        monday = today - fg.timedelta(days=today.weekday())
+        self.update(mode="report", elapsed=1500)
+        self.cli("report", "--direction=Сети", "Практика")
+        with contextlib.closing(fg.connect()) as db:
+            self.assertEqual(fg.archived_plan(db, monday), (300, "", 100, ""))
+        self.config.write_text(CONFIG.replace("[study]", '[study]\nweekly_goal_minutes = 30\n'
+                                                       'weekly_goal_direction = "сети"') + """
+[sport]
+weekly_goal_repetitions = 40
+weekly_goal_exercise = "Жим"
+""")
+        self.cli("add-sport", "жим", "10")
+        self.config.write_text(CONFIG)
+        with contextlib.closing(fg.connect()) as db, db:
+            self.assertEqual(fg.archived_plan(db, monday), (30, "сети", 40, "Жим"))
+            db.executemany("INSERT INTO reports(seconds, summary, direction) VALUES (10, 'Тема', ?)",
+                           [(" СЕТИ ",)] * 60 + [("Другое",)])
+            db.executemany("INSERT INTO sport_entries(exercise, repetitions) VALUES (?, 1)",
+                           [("Жим",)] * 50 + [("Пресс",)])
+        with patch.object(fg, "date", wraps=fg.date) as calendar, \
+                patch.object(sys, "argv", ["fg", "dashboard", "--week", monday.isoformat()]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            calendar.today.return_value = monday + fg.timedelta(weeks=1)
+            fg.main()
+        data = json.loads(output.getvalue())
+        info = data["chart_week"]
+        self.assertTrue(info["saved_plan"])
+        self.assertEqual((len(data["history"]), len(data["sport_history"])), (62, 52))
+        for key, count, total, target, label in [
+                ("study", 61, "2100", "1800", "116,66%"), ("sport", 51, "60", "40", "150%")]:
+            result = info[key]
+            self.assertEqual((result["total"], result["target"], result["percent_label"]), (total, target, label))
+            self.assertEqual(result["count"], count)
+            self.assertEqual(result["days"], [{"date": today.isoformat(), "total": total, "count": count}])
+        self.assertEqual(data["weekly_goal"]["target_seconds"], 18000)
+        self.assertEqual(data["sport_goal"]["target_repetitions"], "100")
+
+    def test_sport_without_valid_config_preserves_week_plan(self):
+        self.cli("add-sport", "Жим", "1")
+        self.config.write_text("[invalid")
+        self.cli("add-sport", "Жим", "2")
+        with contextlib.closing(fg.connect()) as db:
+            self.assertEqual(db.execute("SELECT SUM(repetitions) FROM sport_entries").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT minutes, repetitions FROM weekly_plans").fetchall(), [(300, 100)])
+
+    def test_weekly_goal_optional_direction_and_config(self):
+        with contextlib.closing(fg.connect()) as db, db:
+            db.executemany("INSERT INTO reports(direction, seconds, summary) VALUES (?, ?, 'Практика')",
+                           [(" Linux  тест ", 45), ("LINUX тест", 40), ("Сети", 300), ("", 30)])
+        for name, seconds in [("linux тест", 85), ("", 415), ("Другое", 0)]:
+            self.config.write_text(CONFIG.replace("[study]", f'[study]\nweekly_goal_minutes = 2\nweekly_goal_direction = "{name}"'))
+            goal = json.loads(self.cli("dashboard").stdout)["weekly_goal"]
+            self.assertEqual((goal["target_seconds"], goal["done_seconds"]), (120, seconds))
+        for setting in ["weekly_goal_minutes = 0", "weekly_goal_minutes = true",
+                        "weekly_goal_direction = 1", "weekly_goal_minutes = 10081"]:
+            self.config.write_text(CONFIG.replace("[study]", "[study]\n" + setting))
+            with self.assertRaises(fg.ConfigError):
+                fg.config()
+
+    def test_sport_goal_default_and_config_reload(self):
+        empty = json.loads(self.cli("dashboard").stdout)
+        self.assertEqual(empty["sport_goal"]["target_repetitions"], "100")
+        self.assertEqual(empty["sport_goal"]["done_repetitions"], "0")
+        self.assertEqual(empty["sport_goal"]["exercise"], "")
+        self.assertEqual(empty["weekly_goal"]["target_seconds"], 18000)
+        self.cli("add-sport", "Тяга  блока", "9")
+        self.cli("add-sport", "ТЯГА блока", "5")
+        self.cli("add-sport", "Прыжки", "7")
+        for exercise, done in [("", 21), (" тяга   БЛОКА ", 14), ("Жим", 0)]:
+            study = CONFIG.replace("[study]", "[study]\nweekly_goal_minutes = 75")
+            self.config.write_text(study + f"""
+[sport]
+weekly_goal_repetitions = 20
+weekly_goal_exercise = "{exercise}"
+""")
+            data = json.loads(self.cli("dashboard").stdout)
+            goal = data["sport_goal"]
+            self.assertEqual(data["weekly_goal"]["target_seconds"], 4500)
+            self.assertEqual(goal["exercise"], " ".join(exercise.split()))
+            self.assertEqual(goal["done_repetitions"], str(done))
+            self.assertEqual(goal["remaining_repetitions"], str(max(0, 20 - done)))
+            self.assertEqual(goal["percent"], min(100, 5 * done))
+            self.assertEqual(len(data["sport_week"]), 2)
+            for key in ("start", "end", "days_left"):
+                self.assertEqual(goal[key], data["weekly_goal"][key])
+
+    def test_sport_goal_calendar_exact_pace_and_large_counts(self):
+        monday = fg.date(2026, 12, 28)
+        sport = {"weekly_goal_exercise": "", "weekly_goal_repetitions": 100}
+        values = {"а": [999] * 6 + [1], "б": [0] * 6 + [7]}
+        goal = fg.sport_goal(monday, values, sport)
+        self.assertEqual((goal["start"], goal["end"], goal["days_left"]), ("28.12", "03.01", 7))
+        self.assertEqual((goal["done_repetitions"], goal["repetitions_per_day"]), ("8", "14"))
+        sunday = monday + fg.timedelta(days=6)
+        for done, left in [(99, 1), (100, 0), (2**64, 0)]:
+            goal = fg.sport_goal(sunday, {"а": [done] + [0] * 6}, sport)
+            self.assertEqual(goal["done_repetitions"], str(done))
+            self.assertEqual(goal["repetitions_per_day"], str(left))
+        sport["weekly_goal_repetitions"] = 2**63 - 1
+        goal = fg.sport_goal(sunday, {"а": [2**63 - 2]}, sport)
+        self.assertEqual((goal["percent"], goal["remaining_repetitions"]), (99, "1"))
+
+    def test_daily_plan_uses_full_week_independent_of_progress_and_day(self):
+        monday = fg.date(2026, 12, 28)
+        for minutes, reps, plan_min, plan_reps in [
+            (360, 200, 52, "29"), (28, 140, 4, "20"), (1, 1, 1, "1"),
+            (10080, 2**63 - 1, 1440, "1317624576693539401"),
+        ]:
+            study = {"weekly_goal_minutes": minutes, "weekly_goal_direction": ""}
+            sport = {"weekly_goal_repetitions": reps, "weekly_goal_exercise": ""}
+            for offset, progress in [(0, 0), (3, 1), (6, 2)]:
+                day = monday + fg.timedelta(days=offset)
+                lesson = fg.weekly_goal(day, [0] * 6 + [minutes * 30 * progress], study)
+                workout = fg.sport_goal(day, {"спорт": [0] * 6 + [reps * progress // 2]}, sport)
+                self.assertEqual(lesson["daily_plan_minutes"], plan_min)
+                self.assertEqual(workout["daily_plan_repetitions"], plan_reps)
+                if offset == 6:
+                    self.assertEqual((lesson["minutes_per_day"], workout["repetitions_per_day"]), (0, "0"))
+
+    def test_weekly_percentage_switch_applies_to_both_goals(self):
+        with contextlib.closing(fg.connect()) as db, db:
+            db.execute("INSERT INTO reports(seconds, summary) VALUES (22500, 'Тест')")
+        self.cli("add-sport", "Тяга", "150")
+        for config, labels in [
+            ("", ("125%", "150%")),
+            ("[general]\nshow_overachievement = false", ("100%", "100%")),
+            ("[general]\nshow_overachievement = true", ("125%", "150%")),
+        ]:
+            self.config.write_text(CONFIG + config)
+            data = json.loads(self.cli("dashboard").stdout)
+            study, sport = data["weekly_goal"], data["sport_goal"]
+            self.assertEqual((study["percent_label"], sport["percent_label"]), labels)
+            self.assertEqual((study["remaining_seconds"], sport["remaining_repetitions"]), (0, "0"))
+            self.assertEqual((study["done_seconds"], sport["done_repetitions"]), (22500, "150"))
+            self.assertEqual(sport["percent"], 100)
+        for bad in ("1", '"false"', "[]"):
+            self.config.write_text(CONFIG + "[general]\nshow_overachievement = " + bad)
+            with self.assertRaisesRegex(fg.ConfigError, "general.show_overachievement"):
+                fg.config()
+
+    def test_goal_percentage_precision(self):
+        for done, target, expected in [
+            (0, 100, "0%"), (29, 100, "29%"), (9999, 10000, "99%"),
+            (100, 100, "100%"), (18001, 18000, ">100%"), (301, 300, "100,33%"),
+            (9, 8, "112,5%"), (2**64, 1, f"{2**64 * 100}%"),
+        ]:
+            self.assertEqual(fg.goal_percent_label(done, target, True), expected)
+            self.assertEqual(fg.goal_percent_label(done, target, False), f"{min(100, done*100//target)}%")
+
+    def test_sport_goal_config_errors(self):
+        for value in ("0", "-1", "true", "3.5", '"100"', str(2**63)):
+            self.config.write_text(CONFIG + f"[sport]\nweekly_goal_repetitions = {value}\n")
+            with self.assertRaisesRegex(fg.ConfigError, "sport.weekly_goal_repetitions"):
+                fg.config()
+        self.config.write_text(CONFIG + "[sport]\nweekly_goal_exercise = 42\n")
+        with self.assertRaisesRegex(fg.ConfigError, "sport.weekly_goal_exercise"):
+            fg.config()
 
     def test_extension_pause_resume_finish(self):
         self.update(mode="report", elapsed=1500)
