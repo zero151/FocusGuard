@@ -15,7 +15,9 @@
 <details>
 <summary>Скриншоты</summary>
 
-<img width="914" height="1026" alt="Окно FocusGuard" src="https://github.com/user-attachments/assets/672dde5b-ad0c-4aa3-bd37-645df14e4ad2" />
+<img width="910" height="1023" alt="image" src="https://github.com/user-attachments/assets/cb784657-e994-416b-bbe6-e2d750bd8b05" />
+
+<img width="904" height="1018" alt="image" src="https://github.com/user-attachments/assets/e09a584b-f273-41bf-9585-41956a2f768f" />
 
 </details>
 
