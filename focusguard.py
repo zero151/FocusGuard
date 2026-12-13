@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("FocusGuard требует Python 3.11 или новее. Обнови Python в Omarchy.")
+
 import json
 import math
 import re
@@ -10,7 +15,6 @@ import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import sqlite3
 import subprocess
-import sys
 import time
 import tomllib
 import uuid
@@ -34,12 +38,13 @@ class ConfigError(ValueError):
     """An unreadable or invalid setting in the user's TOML file."""
 
 
-def config():
+def config(path=None):
+    path = CONFIG if path is None else path
     try:
-        with CONFIG.open("rb") as stream:
+        with path.open("rb") as stream:
             cfg = tomllib.load(stream)
     except (OSError, ValueError) as error:
-        raise ConfigError(f"Ошибка чтения {CONFIG}: {error}") from error
+        raise ConfigError(f"Ошибка чтения {path}: {error}") from error
 
     def setting(section, key, default=None):
         table = cfg.get(section)
@@ -1278,8 +1283,16 @@ def prompt_direction(db, cfg):
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "status"
 
+    if command in ("doctor", "update"):
+        if len(sys.argv) != 2:
+            sys.exit(f"Использование: focusguard {command}")
+        from install import run
+        sys.exit(run(command))
+
     if command in ("help", "--help", "-h"):
         print(HELP_TEXT)
+        print("focusguard doctor — проверить установку и таймер.\n"
+              "focusguard update — обновить из Git с резервной копией.\n")
         print('focusguard stats study\nfocusguard stats sport "Упражнение"\n'
               '    Статистика за 30 дней, 90 дней и всё время. В окне нажми «Подробнее».\n')
         print('focusguard add-direction "Название"\n    Сохранить направление для будущих отчётов.\n'

@@ -170,7 +170,7 @@ def follow(node, keys):
     return node
 
 
-def installed_games(root):
+def library_paths(root):
     libraries = {root}
     folders = root / "steamapps/libraryfolders.vdf"
     if folders.exists():
@@ -182,7 +182,11 @@ def installed_games(root):
                 path = value(entry, "path") if isinstance(entry.value, dict) else entry.value
                 if isinstance(path, str) and Path(path).is_absolute():
                     libraries.add(Path(path))
-    for base in sorted(libraries):
+    return [root, *sorted(libraries - {root})]
+
+
+def installed_games(root):
+    for base in library_paths(root):
         for manifest in sorted((base / "steamapps").glob("appmanifest_*.acf")):
             info = child(text_vdf(manifest.read_bytes()), "appstate")
             if info is None:

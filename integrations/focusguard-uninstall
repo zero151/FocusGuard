@@ -21,7 +21,9 @@ systemctl --user daemon-reload
 
 backup=$(mktemp -d "$HOME/focusguard-archive.XXXXXX")
 
-for item in "$HOME/.local/share/Steam/steamapps/common/dota 2 beta/game/dota/cfg/gamestate_integration/gamestate_integration_focusguard.cfg" "$HOME/.local/share/applications/focusguard.desktop" "$HOME/.local/share/icons/focusguard.svg"; do
+(cd "$assets/.." && python -m integrations.dota "$backup")
+
+for item in "$HOME/.local/share/applications/focusguard.desktop" "$HOME/.local/share/icons/focusguard.svg"; do
     if [[ -e "$item" || -L "$item" ]]; then
         mv -- "$item" "$backup/"
     fi
